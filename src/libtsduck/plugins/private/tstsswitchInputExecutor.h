@@ -15,6 +15,9 @@
 #include "tstsswitchPluginExecutor.h"
 #include "tsInputSwitcherArgs.h"
 #include "tsInputPlugin.h"
+#include "tsSignalizationDemux.h"
+#include "tsSignalizationHandlerInterface.h"
+#include "tsDuckContext.h"
 
 namespace ts {
     namespace tsswitch {
@@ -22,9 +25,10 @@ namespace ts {
         //! Execution context of a tsswitch input plugin.
         //! @ingroup libtsduck plugin
         //!
-        class InputExecutor : public PluginExecutor
+        class InputExecutor: public PluginExecutor, private SignalizationHandlerInterface
         {
             TS_NOBUILD_NOCOPY(InputExecutor);
+
         public:
             //!
             //! Constructor.
@@ -77,6 +81,23 @@ namespace ts {
             void terminateInput();
 
             //!
+            //! Clear the input buffer.
+            //!
+            void clearBuffer();
+
+            //!
+            //! Tell the input executor to wait for an I-frame before accepting packets.
+            //! @param [in] on True to wait for an I-frame.
+            //!
+            void setWaitIFrame(bool on);
+
+            //!
+            //! Check if the input executor is waiting for an I-frame.
+            //! @return True if waiting for an I-frame.
+            //!
+            bool isWaitingIFrame() const;
+
+            //!
             //! Get the area of packet to output.
             //! Indirectly called from the output plugin when it needs some packets.
             //! The input thread shall reserve this area since the output plugin
@@ -100,28 +121,38 @@ namespace ts {
             virtual size_t pluginIndex() const override;
 
         private:
-            InputPlugin*           _input;                // Plugin API.
-            const size_t           _pluginIndex;          // Index of this input plugin.
-            TSPacketVector         _buffer;               // Packet buffer.
-            TSPacketMetadataVector _metadata;             // Packet metadata.
-            std::recursive_mutex   _mutex {};             // Mutex to protect all subsequent fields.
-            std::condition_variable_any _todo {};         // Condition to signal something to do.
-            bool                   _isCurrent = false;    // This plugin is the current input one.
-            bool                   _outputInUse = false;  // The output part of the buffer is currently in use by the output plugin.
-            bool                   _startRequest = false; // Start input requested.
-            bool                   _stopRequest = false;  // Stop input requested.
-            bool                   _terminated = false;   // Terminate thread.
-            size_t                 _outFirst = 0;         // Index of first packet to output in _buffer.
-            size_t                 _outCount = 0;         // Number of packets to output, not always contiguous, may wrap up.
-            monotonic_time         _start_time {monotonic_time::clock::now()}; // Creation time, initialized with current system time.
+            InputPlugin* _input;                                        // Plugin API.
+            const size_t _pluginIndex;                                  // Index of this input plugin.
+            TSPacketVector _buffer;                                     // Packet buffer.
+            TSPacketMetadataVector _metadata;                           // Packet metadata.
+            mutable std::recursive_mutex _mutex {};                     // Mutex to protect all subsequent fields.
+            std::condition_variable_any _todo {};                       // Condition to signal something to do.
+            bool _isCurrent = false;                                    // This plugin is the current input one.
+            bool _outputInUse = false;                                  // The output part of the buffer is currently in use by the output plugin.
+            size_t _outCountInUse = 0;                                  // Number of packets currently in use by the output plugin.
+            bool _startRequest = false;                                 // Start input requested.
+            bool _stopRequest = false;                                  // Stop input requested.
+            bool _terminated = false;                                   // Terminate thread.
+            bool _waitIFrame = false;                                   // Wait for I-frame before accepting packets.
+            size_t _droppedCount = 0;                                   // Number of dropped packets while waiting for I-frame.
+            DuckContext _duck;                                          // TSDuck context for signalization.
+            SignalizationDemux _demux;                                  // Signalization demux for background discovery.
+            PID _videoPID = PID_NULL;                                   // Cached video PID.
+            CodecType _videoCodec = CodecType::UNDEFINED;               // Cached video codec.
+            size_t _outFirst = 0;                                       // Index of first packet to output in _buffer.
+            size_t _outCount = 0;                                       // Number of packets to output, not always contiguous, may wrap up.
+            monotonic_time _start_time {monotonic_time::clock::now()};  // Creation time, initialized with current system time.
 
             // Implementation of Thread.
             virtual void main() override;
+
+            // Signalization handler.
+            virtual void handlePMT(const PMT& table, PID pid) override;
         };
 
         //!
         //! Vector of pointers to InputExecutor.
         //!
         using InputExecutorVector = std::vector<InputExecutor*>;
-    }
-}
+    }  // namespace tsswitch
+}  // namespace ts

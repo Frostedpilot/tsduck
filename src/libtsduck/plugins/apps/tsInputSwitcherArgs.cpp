@@ -111,6 +111,13 @@ void ts::InputSwitcherArgs::defineArgs(Args& args)
               u"By default, only one input plugin is started at a time. When switching, "
               u"the current input is first stopped and then the next one is started.");
 
+    args.option(u"failover");
+    args.help(u"failover",
+              u"Specifically designed for failover. When network dead is detected, "
+              u"the output is suspended (freeze image) and the target input buffer is cleared. "
+              u"The output is resumed only when a packet with an I-frame is found in the "
+              u"new input stream.");
+
     args.option(u"first-input", 0, Args::UNSIGNED);
     args.help(u"first-input",
               u"Specify the index of the first input plugin to start. "
@@ -182,6 +189,7 @@ bool ts::InputSwitcherArgs::loadArgs(DuckContext& duck, Args& args)
     app_name = args.appName();
     fast_switch = args.present(u"fast-switch");
     delayed_switch = args.present(u"delayed-switch");
+    failover = args.present(u"failover");
     terminate = args.present(u"terminate");
     args.getIntValue(cycle_count, u"cycle", args.present(u"infinite") ? 0 : 1);
     args.getIntValue(buffered_packets, u"buffer-packets", DEFAULT_BUFFERED_PACKETS);

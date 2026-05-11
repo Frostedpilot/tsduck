@@ -8,6 +8,8 @@
 
 #include "tstsswitchInputExecutor.h"
 #include "tstsswitchCore.h"
+#include "tsPESPacket.h"
+#include <vector>
 
 
 //----------------------------------------------------------------------------
@@ -25,7 +27,9 @@ ts::tsswitch::InputExecutor::InputExecutor(const InputSwitcherArgs& opt,
     _input(dynamic_cast<InputPlugin*>(PluginThread::plugin())),
     _pluginIndex(index),
     _buffer(opt.buffered_packets),
-    _metadata(opt.buffered_packets)
+    _metadata(opt.buffered_packets),
+    _duck(&log),
+    _demux(_duck, this, {TID_PMT})
 {
     // Make sure that the input plugins display their index.
     setLogName(UString::Format(u"%s[%d]", pluginName(), _pluginIndex));
@@ -112,6 +116,64 @@ void ts::tsswitch::InputExecutor::terminateInput()
 
 
 //----------------------------------------------------------------------------
+// Clear input buffer.
+//----------------------------------------------------------------------------
+
+void ts::tsswitch::InputExecutor::clearBuffer()
+{
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    // Discard all packets, except those currently used by the output plugin.
+    debug(u"clearing buffer: total %d packets, keeping %d packets currently in use", _outCount, _outCountInUse);
+    _outCount = _outCountInUse;
+    // Note: _outFirst does not change since the packets in use start at _outFirst.
+}
+
+
+//----------------------------------------------------------------------------
+// Set wait for I-frame.
+//----------------------------------------------------------------------------
+
+void ts::tsswitch::InputExecutor::setWaitIFrame(bool on)
+{
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    if (on != _waitIFrame) {
+        debug(u"setting wait-for-I-frame to %s", on);
+        _droppedCount = 0;
+    }
+    _waitIFrame = on;
+}
+
+bool ts::tsswitch::InputExecutor::isWaitingIFrame() const
+{
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+    return _waitIFrame;
+}
+
+
+//----------------------------------------------------------------------------
+// Signalization handling.
+//----------------------------------------------------------------------------
+
+void ts::tsswitch::InputExecutor::handlePMT(const PMT& table, PID pid)
+{
+    std::lock_guard<std::recursive_mutex> lock(_mutex);
+
+    // Look for the first video stream in the PMT.
+    for (const auto& it : table.streams) {
+        if (StreamTypeIsVideo(it.second.stream_type)) {
+            const CodecType codec = it.second.getCodec(_duck);
+            if (_videoPID != it.first || _videoCodec != codec) {
+                _videoPID = it.first;
+                _videoCodec = codec;
+                verbose(u"found video on PID 0x%X, codec %s", _videoPID, CodecTypeEnum().name(_videoCodec));
+            }
+            break;
+        }
+    }
+}
+
+
+//----------------------------------------------------------------------------
 // Get some packets to output.
 // Indirectly called from the output plugin when it needs some packets.
 //----------------------------------------------------------------------------
@@ -122,87 +184,77 @@ void ts::tsswitch::InputExecutor::getOutputArea(ts::TSPacket*& first, TSPacketMe
     first = &_buffer[_outFirst];
     data = &_metadata[_outFirst];
     count = std::min(_outCount, _buffer.size() - _outFirst);
+    _outCountInUse = count;
     _outputInUse = count > 0;
     _todo.notify_one();
 }
 
 
 //----------------------------------------------------------------------------
-// Free output packets (after being sent).
+// Free an output area which was previously returned by getOutputArea().
 // Indirectly called from the output plugin after sending packets.
 //----------------------------------------------------------------------------
 
 void ts::tsswitch::InputExecutor::freeOutput(size_t count)
 {
     std::lock_guard<std::recursive_mutex> lock(_mutex);
-    assert(count <= _outCount);
-    _outFirst = (_outFirst + count) % _buffer.size();
-    _outCount -= count;
+    if (count <= _outCount) {
+        _outFirst = (_outFirst + count) % _buffer.size();
+        _outCount -= count;
+    }
+    else {
+        // Buffer was cleared while output was in use.
+        _outFirst = 0;
+        _outCount = 0;
+    }
+    _outCountInUse = 0;
     _outputInUse = false;
     _todo.notify_one();
 }
 
 
 //----------------------------------------------------------------------------
-// Invoked in the context of the plugin thread.
+// Thread main loop.
 //----------------------------------------------------------------------------
 
 void ts::tsswitch::InputExecutor::main()
 {
     debug(u"input thread started");
 
-    // Main loop. Each iteration is a complete input session.
-    for (;;) {
+    while (!_terminated) {
 
-        // Initial sequence under mutex protection.
-        debug(u"waiting for input session");
+        // 1. Wait for an input session to start.
         {
             std::unique_lock<std::recursive_mutex> lock(_mutex);
-            // Reset input buffer.
-            _outFirst = 0;
-            _outCount = 0;
-            // Wait for start or terminate.
-            while (!_startRequest && !_terminated) {
+            while (!_terminated && !_startRequest) {
                 _todo.wait(lock);
             }
-            // Exit main loop when termination is requested.
             if (_terminated) {
                 break;
             }
-            // At this point, start is requested, reset trigger.
+            // Start input session.
             _startRequest = false;
-            _stopRequest = false;
-            // Inform the TSP layer to reset plugin session accounting.
-            restartPluginSession();
         }
 
-        // Here, we need to start an input session.
-        debug(u"starting input plugin");
-        const bool started = _input->start();
-        debug(u"input plugin started, status: %s", started);
-        _core.inputStarted(_pluginIndex, started);
+        bool success = _input->start();
+        _core.inputStarted(_pluginIndex, success);
 
-        if (!started) {
-            // Failed to start.
-            _core.inputStopped(_pluginIndex, false);
-            // Loop back, waiting for a new session.
+        if (!success) {
+            // Failed to start. Wait for next session or termination.
             continue;
         }
 
-        // Loop on incoming packets.
-        for (;;) {
+        // 2. Input session loop.
+        while (!_terminated && !_stopRequest) {
 
-            // Input area (first packet index and packet count).
             size_t inFirst = 0;
             size_t inCount = 0;
 
-            // Initial sequence under mutex protection.
+            // Wait for some space in the buffer.
             {
-                // Wait for free buffer or stop.
                 std::unique_lock<std::recursive_mutex> lock(_mutex);
-                while (_outCount >= _buffer.size() && !_stopRequest && !_terminated) {
-                    if (_isCurrent || !_opt.fast_switch) {
-                        // This is the current input, we must not lose packet.
+                while (!_terminated && !_stopRequest && _outCount >= _buffer.size()) {
+                    if (_isCurrent || _opt.fast_switch) {
                         // Wait for the output thread to free some packets.
                         _todo.wait(lock);
                     }
@@ -241,6 +293,164 @@ void ts::tsswitch::InputExecutor::main()
                 debug(u"received end of input from plugin");
                 break;
             }
+
+            // Feed the demux for background discovery.
+            for (size_t n = 0; n < inCount; ++n) {
+                _demux.feedPacket(_buffer[inFirst + n]);
+            }
+
+            // If we are waiting for an I-frame, drop all packets until one is found.
+            if (_waitIFrame) {
+                size_t foundPacketIndex = NPOS;
+                std::vector<uint8_t> concat;
+                std::vector<size_t> pl_sizes;
+
+                // Lock for safe access to discovery results.
+                PID videoPID = PID_NULL;
+                CodecType videoCodec = CodecType::UNDEFINED;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(_mutex);
+                    videoPID = _videoPID;
+                    videoCodec = _videoCodec;
+                }
+
+                for (size_t n = 0; n < inCount; ++n) {
+                    const TSPacket& pkt(_buffer[inFirst + n]);
+
+                    // Filter by video PID if known.
+                    if (videoPID != PID_NULL && pkt.getPID() != videoPID) {
+                        continue;
+                    }
+
+                    // We try to detect an I-frame by analyzing the PES payload.
+                    if (pkt.getPUSI() && pkt.hasPayload()) {
+                        // Concatenate payloads from this packet and subsequent packets in the received batch
+                        // (up to a reasonable limit) and run FindIntraImage on the concatenated buffer.
+                        const size_t MAX_CONCAT = 8192;  // bytes
+                        concat.clear();
+                        pl_sizes.clear();
+                        concat.reserve(MAX_CONCAT);
+                        pl_sizes.reserve(inCount - n);
+
+                        for (size_t m = n; m < inCount && concat.size() < MAX_CONCAT; ++m) {
+                            const TSPacket& p2(_buffer[inFirst + m]);
+                            // If we know the PID, only concatenate from that PID.
+                            if (p2.hasPayload() && (videoPID == PID_NULL || p2.getPID() == videoPID)) {
+                                const size_t psz = p2.getPayloadSize();
+                                const size_t to_copy = std::min(psz, MAX_CONCAT - concat.size());
+                                concat.insert(concat.end(), p2.getPayload(), p2.getPayload() + to_copy);
+                                pl_sizes.push_back(to_copy);
+                            }
+                        }
+
+                        // Search for PES start prefix (00 00 01) inside the concatenated buffer.
+                        const uint8_t* const cdata = concat.data();
+                        const size_t csize = concat.size();
+                        for (size_t p = 0; p + 3 <= csize; ++p) {
+                            if (cdata[p] == 0x00 && cdata[p + 1] == 0x00 && cdata[p + 2] == 0x01) {
+                                // Check that there is a valid PES header at this position.
+                                const size_t header = PESPacket::HeaderSize(cdata + p, csize - p);
+                                if (header > 0) {
+                                    // If a PES start was found, analyze from that position.
+                                    size_t off = NPOS;
+                                    if (videoCodec != CodecType::UNDEFINED) {
+                                        // Use known codec.
+                                        off = PESPacket::FindIntraImage(cdata + p, csize - p, ST_NULL, videoCodec);
+                                        if (off != NPOS) {
+                                            debug(u"found I-frame using cached codec %s", CodecTypeEnum().name(videoCodec));
+                                        }
+                                        else {
+                                            debug(u"failed to find I-frame using cached codec %s, trying fallbacks", CodecTypeEnum().name(videoCodec));
+                                        }
+                                    }
+
+                                    if (off == NPOS) {
+                                        // Try multiple codecs since we don't know the exact format yet or cached codec failed.
+                                        off = PESPacket::FindIntraImage(cdata + p, csize - p);
+                                        if (off != NPOS) {
+                                            debug(u"found I-frame using generic detection");
+                                        }
+                                        if (off == NPOS) {
+                                            off = PESPacket::FindIntraImage(cdata + p, csize - p, ST_NULL, CodecType::AVC);
+                                            if (off != NPOS) {
+                                                debug(u"found I-frame using AVC fallback");
+                                            }
+                                        }
+                                        if (off == NPOS) {
+                                            off = PESPacket::FindIntraImage(cdata + p, csize - p, ST_NULL, CodecType::HEVC);
+                                            if (off != NPOS) {
+                                                debug(u"found I-frame using HEVC fallback");
+                                            }
+                                        }
+                                        if (off == NPOS) {
+                                            off = PESPacket::FindIntraImage(cdata + p, csize - p, ST_NULL, CodecType::VVC);
+                                            if (off != NPOS) {
+                                                debug(u"found I-frame using VVC fallback");
+                                            }
+                                        }
+                                    }
+                                    if (off != NPOS) {
+                                        // Found it! Map byte offset within concat buffer to packet index.
+                                        size_t remaining = p + off;
+                                        size_t packetOffset = 0;
+                                        for (; packetOffset < pl_sizes.size(); ++packetOffset) {
+                                            if (remaining < pl_sizes[packetOffset]) {
+                                                break;
+                                            }
+                                            remaining -= pl_sizes[packetOffset];
+                                        }
+                                        // Map pl_sizes index back to actual packet index in _buffer.
+                                        // We need to find which packet contributed to the packetOffset-th element of pl_sizes.
+                                        size_t actualN = n;
+                                        size_t contributedCount = 0;
+                                        for (size_t m = n; m < inCount && contributedCount <= packetOffset; ++m) {
+                                            const TSPacket& p2(_buffer[inFirst + m]);
+                                            if (p2.hasPayload() && (videoPID == PID_NULL || p2.getPID() == videoPID)) {
+                                                if (contributedCount == packetOffset) {
+                                                    actualN = m;
+                                                    break;
+                                                }
+                                                contributedCount++;
+                                            }
+                                        }
+                                        foundPacketIndex = actualN;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (foundPacketIndex != NPOS) {
+                                break;
+                            }
+                        }
+                    }
+                    if (foundPacketIndex != NPOS) {
+                        break;
+                    }
+                }
+
+                if (foundPacketIndex != NPOS) {
+                    // Found sync point! Keep packets from this one and subsequent ones.
+                    verbose(u"found sync point (I-frame) at packet index %d in received batch", foundPacketIndex);
+                    _waitIFrame = false;
+                    _droppedCount = 0;
+                    // Shift remaining packets to the beginning of the receive area.
+                    if (foundPacketIndex > 0) {
+                        std::copy(&_buffer[inFirst + foundPacketIndex], &_buffer[inFirst + inCount], &_buffer[inFirst]);
+                        std::copy(&_metadata[inFirst + foundPacketIndex], &_metadata[inFirst + inCount], &_metadata[inFirst]);
+                        inCount -= foundPacketIndex;
+                    }
+                }
+                else {
+                    // Still waiting, drop all received packets.
+                    _droppedCount += inCount;
+                    if (_droppedCount >= 1000) {
+                        debug(u"still waiting for I-frame, dropped %d packets so far...", _droppedCount);
+                        _droppedCount = 0;
+                    }
+                    continue;
+                }
+            }
+
             addPluginPackets(inCount);
 
             // Fill input time stamps with monotonic clock if none was provided by the input plugin.
@@ -252,31 +462,18 @@ void ts::tsswitch::InputExecutor::main()
                 }
             }
 
-            // Signal the presence of received packets.
+            // Successfully received and filtered packets are now available for output.
             {
                 std::lock_guard<std::recursive_mutex> lock(_mutex);
                 _outCount += inCount;
             }
+
             _core.inputReceived(_pluginIndex);
         }
 
-        // At end of session, make sure that the output buffer is not in use by the output plugin.
-        {
-            // Wait for the output plugin to release the buffer.
-            // In case of normal end of input (no stop, no terminate), wait for all output to be gone.
-            std::unique_lock<std::recursive_mutex> lock(_mutex);
-            while (_outputInUse || (_outCount > 0 && !_stopRequest && !_terminated)) {
-                debug(u"input terminated, waiting for output plugin to release the buffer");
-                _todo.wait(lock);
-            }
-            // And reset the output part of the buffer.
-            _outFirst = 0;
-            _outCount = 0;
-        }
-
-        // End of input session.
-        debug(u"stopping input plugin");
-        _core.inputStopped(_pluginIndex, _input->stop());
+        // 3. End of input session.
+        _input->stop();
+        _core.inputStopped(_pluginIndex, true);
     }
 
     debug(u"input thread terminated");

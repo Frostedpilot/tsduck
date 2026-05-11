@@ -31,6 +31,7 @@ namespace ts {
         UString             app_name {};            //!< Application name, for help messages.
         bool                fast_switch = false;    //!< Fast switch between input plugins.
         bool                delayed_switch = false; //!< Delayed switch between input plugins.
+        bool                failover = false;       //!< Failover mode: freeze output, clear buffers and wait for I-frame.
         bool                terminate = false;      //!< Terminate when one input plugin completes.
         size_t              first_input = 0;        //!< Index of first input plugin.
         size_t              primary_input = NPOS;   //!< Index of primary input plugin, NPOS if there is none.

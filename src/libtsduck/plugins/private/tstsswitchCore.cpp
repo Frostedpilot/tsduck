@@ -172,8 +172,39 @@ void ts::tsswitch::Core::setInputLocked(size_t index, bool abortCurrent)
     else if (index != _curPlugin) {
         _log.debug(u"switch input %d to %d", _curPlugin, index);
 
+        // Cancel any pending actions for the current plugin (except stopping it).
+        cancelActions(~WAIT_STOPPED, _curPlugin);
+
         // The processing depends on the switching mode.
-        if (_opt.delayed_switch) {
+        if (_opt.failover) {
+            // Specifically designed for failover.
+            _log.verbose(u"failover switch: suspending output and waiting for I-frame on new input %d", index);
+            enqueue(Action(SUSPEND_TIMEOUT));
+            enqueue(Action(SUSPEND_OUTPUT));
+            if (_opt.fast_switch || _curPlugin == _opt.primary_input) {
+                enqueue(Action(NOTIF_CURRENT, _curPlugin, false));
+            }
+            else {
+                enqueue(Action(ABORT_INPUT, _curPlugin, abortCurrent));
+                enqueue(Action(STOP, _curPlugin));
+                enqueue(Action(WAIT_STOPPED, _curPlugin));
+            }
+            enqueue(Action(CLEAR_BUFFER, _curPlugin));
+            enqueue(Action(SET_CURRENT, index));
+            enqueue(Action(CLEAR_BUFFER, index));
+            enqueue(Action(WAIT_I_FRAME, index));
+            if (_opt.fast_switch || index == _opt.primary_input) {
+                enqueue(Action(NOTIF_CURRENT, index, true));
+            }
+            else {
+                enqueue(Action(START, index, true));
+                enqueue(Action(WAIT_STARTED, index));
+            }
+            enqueue(Action(WAIT_INPUT, index));
+            enqueue(Action(RESUME_OUTPUT));
+            enqueue(Action(RESTART_TIMEOUT));
+        }
+        else if (_opt.delayed_switch) {
             // With --delayed-switch, first start the next plugin.
             // The current plugin will be stopped when the first packet is received in the next plugin.
             // The primary input is never stopped (and consequently never restarted).
@@ -254,7 +285,11 @@ const ts::Names ts::tsswitch::Core::_actionNames({
     {u"SET_CURRENT",     SET_CURRENT},
     {u"RESTART_TIMEOUT", RESTART_TIMEOUT},
     {u"SUSPEND_TIMEOUT", SUSPEND_TIMEOUT},
-    {u"ABORT_INPUT",     ABORT_INPUT}
+    {u"ABORT_INPUT",     ABORT_INPUT},
+    {u"SUSPEND_OUTPUT",  SUSPEND_OUTPUT},
+    {u"RESUME_OUTPUT",   RESUME_OUTPUT},
+    {u"CLEAR_BUFFER",    CLEAR_BUFFER},
+    {u"WAIT_I_FRAME",    WAIT_I_FRAME}
 });
 
 
@@ -306,11 +341,11 @@ void ts::tsswitch::Core::enqueue(const Action& action, bool highPriority)
 // Remove all instructions with type in bitmask.
 //----------------------------------------------------------------------------
 
-void ts::tsswitch::Core::cancelActions(int typeMask)
+void ts::tsswitch::Core::cancelActions(int typeMask, size_t index)
 {
     for (auto it = _actions.begin(); it != _actions.end(); ) {
         // Check if the current action is one that must be removed.
-        if ((int(it->type) & typeMask) != 0) {
+        if ((int(it->type) & typeMask) != 0 && (index == NPOS || it->index == index)) {
             // Yes, remove instruction.
             _log.debug(u"cancel action %s", *it);
             it = _actions.erase(it);
@@ -367,6 +402,26 @@ void ts::tsswitch::Core::execute(const Action& event)
                 if (action.flag && !_inputs[action.index]->abortInput()) {
                     _log.warning(u"input plugin %s does not support interruption, blocking may occur", _inputs[action.index]->pluginName());
                 }
+                break;
+            }
+            case SUSPEND_OUTPUT: {
+                _log.verbose(u"suspending output plugin (freeze image)");
+                _outputSuspended = true;
+                _gotInput.notify_all();
+                break;
+            }
+            case RESUME_OUTPUT: {
+                _log.verbose(u"resuming output plugin");
+                _outputSuspended = false;
+                _gotInput.notify_all();
+                break;
+            }
+            case CLEAR_BUFFER: {
+                _inputs[action.index]->clearBuffer();
+                break;
+            }
+            case WAIT_I_FRAME: {
+                _inputs[action.index]->setWaitIFrame(true);
                 break;
             }
             case RESTART_TIMEOUT: {
@@ -428,6 +483,9 @@ bool ts::tsswitch::Core::getOutputArea(size_t& pluginIndex, TSPacket*& first, TS
             first = nullptr;
             count = 0;
         }
+        else if (_outputSuspended) {
+            count = 0;
+        }
         else {
             _inputs[_curPlugin]->getOutputArea(first, data, count);
         }
@@ -474,7 +532,8 @@ bool ts::tsswitch::Core::inputStarted(size_t pluginIndex, bool success)
     execute(Action(WAIT_STARTED, pluginIndex, success));
 
     // Start the receive timeout, if any, when the current input is started.
-    if (pluginIndex == _curPlugin) {
+    // In failover mode, we wait for a sync point before starting the timeout.
+    if (pluginIndex == _curPlugin && !_opt.failover) {
         _receiveWatchDog.restart();
     }
 
@@ -492,7 +551,8 @@ bool ts::tsswitch::Core::inputReceived(size_t pluginIndex)
     std::lock_guard<std::recursive_mutex> lock(_mutex);
 
     // Restart the receive timeout, if any, when the current input receives packets.
-    if (pluginIndex == _curPlugin) {
+    // In failover mode, we wait for a sync point before starting the timeout.
+    if (pluginIndex == _curPlugin && (!_opt.failover || !_inputs[pluginIndex]->isWaitingIFrame())) {
         _receiveWatchDog.restart();
     }
 
@@ -503,20 +563,42 @@ bool ts::tsswitch::Core::inputReceived(size_t pluginIndex)
     // after executing all actions, then automatically switch to it.
     if (pluginIndex == _opt.primary_input && _curPlugin != _opt.primary_input) {
         _log.verbose(u"received data, switching back to primary input plugin (#%d to #%d)", _curPlugin, _opt.primary_input);
-        // Remove all pending actions.
-        _log.debug(u"clearing action queue, %s events canceled", _actions.size());
+        // Remove all pending actions and events for a fresh start.
+        _log.debug(u"clearing action queue, %d actions canceled", int(_actions.size()));
         _actions.clear();
+        _events.clear();
         // Define a new set of actions.
-        enqueue(Action(SUSPEND_TIMEOUT));
-        enqueue(Action(NOTIF_CURRENT, _curPlugin, false));
-        enqueue(Action(SET_CURRENT, _opt.primary_input));
-        enqueue(Action(NOTIF_CURRENT, _opt.primary_input, true));
-        if (!_opt.fast_switch) {
-            enqueue(Action(ABORT_INPUT, _curPlugin, true));
-            enqueue(Action(STOP, _curPlugin));
-            enqueue(Action(WAIT_STOPPED, _curPlugin));
+        if (_opt.failover) {
+            _log.verbose(u"failover: clearing buffers and waiting for I-frame on primary input");
+            enqueue(Action(SUSPEND_TIMEOUT));
+            enqueue(Action(SUSPEND_OUTPUT));
+            enqueue(Action(NOTIF_CURRENT, _curPlugin, false));
+            enqueue(Action(CLEAR_BUFFER, _curPlugin));
+            enqueue(Action(SET_CURRENT, _opt.primary_input));
+            enqueue(Action(CLEAR_BUFFER, _opt.primary_input));
+            enqueue(Action(WAIT_I_FRAME, _opt.primary_input));
+            enqueue(Action(NOTIF_CURRENT, _opt.primary_input, true));
+            if (!_opt.fast_switch) {
+                enqueue(Action(ABORT_INPUT, _curPlugin, true));
+                enqueue(Action(STOP, _curPlugin));
+                enqueue(Action(WAIT_STOPPED, _curPlugin));
+            }
+            enqueue(Action(WAIT_INPUT, _opt.primary_input));
+            enqueue(Action(RESUME_OUTPUT));
+            enqueue(Action(RESTART_TIMEOUT));
         }
-        enqueue(Action(RESTART_TIMEOUT));
+        else {
+            enqueue(Action(SUSPEND_TIMEOUT));
+            enqueue(Action(NOTIF_CURRENT, _curPlugin, false));
+            enqueue(Action(SET_CURRENT, _opt.primary_input));
+            enqueue(Action(NOTIF_CURRENT, _opt.primary_input, true));
+            if (!_opt.fast_switch) {
+                enqueue(Action(ABORT_INPUT, _curPlugin, true));
+                enqueue(Action(STOP, _curPlugin));
+                enqueue(Action(WAIT_STOPPED, _curPlugin));
+            }
+            enqueue(Action(RESTART_TIMEOUT));
+        }
         // Execute actions.
         execute();
         assert(_curPlugin == _opt.primary_input);
@@ -545,17 +627,22 @@ bool ts::tsswitch::Core::inputStopped(size_t pluginIndex, bool success)
     {
         std::lock_guard<std::recursive_mutex> lock(_mutex);
 
-        // Count end of cycle when the last plugin terminates.
-        if (pluginIndex == _inputs.size() - 1) {
+        // Count end of cycle when the last plugin terminates naturally (it must be the current one).
+        if (pluginIndex == _inputs.size() - 1 && pluginIndex == _curPlugin) {
             _curCycle++;
         }
 
+        // Clear all pending actions for this plugin.
+        cancelActions(START | WAIT_STARTED | WAIT_INPUT | STOP | WAIT_STOPPED, pluginIndex);
+
         // Check if the complete processing is terminated.
-        stopRequest = _opt.terminate || (_opt.cycle_count > 0 && _curCycle >= _opt.cycle_count);
+        // We stop if the current plugin terminates and --terminate was requested,
+        // or if we have completed the requested number of cycles.
+        stopRequest = (_opt.terminate && pluginIndex == _curPlugin) || (_opt.cycle_count > 0 && _curCycle >= _opt.cycle_count);
 
         if (stopRequest) {
             // Need to stop now. Remove any further action, except waiting for termination.
-            cancelActions(~WAIT_STOPPED);
+            cancelActions(~WAIT_STOPPED, NPOS);
             // Do not trigger receive timeout while terminating.
             enqueue(Action(SUSPEND_TIMEOUT), true);
         }

@@ -142,6 +142,10 @@ namespace ts {
                 RESTART_TIMEOUT = 0x0100,  // Restart the input timeout on current input.
                 SUSPEND_TIMEOUT = 0x0200,  // Suspend the input timeout on current input.
                 ABORT_INPUT     = 0x0400,  // Abort current input if flags is true.
+                SUSPEND_OUTPUT  = 0x0800,  // Suspend output (freeze).
+                RESUME_OUTPUT   = 0x1000,  // Resume output.
+                CLEAR_BUFFER    = 0x2000,  // Clear input buffer of a plugin.
+                WAIT_I_FRAME    = 0x4000,  // Wait for I-frame on a plugin.
             };
 
             // Description of an action with its parameters.
@@ -179,6 +183,7 @@ namespace ts {
             size_t                      _curPlugin = 0;     // Index of current input plugin.
             size_t                      _curCycle = 0;      // Current input cycle number.
             volatile bool               _terminate = false; // Terminate complete processing.
+            volatile bool               _outputSuspended = false; // Output is suspended (freeze image).
             ActionQueue                 _actions {};        // Sequential queue list of actions to execute.
             ActionSet                   _events {};         // Pending events, waiting to be cleared.
 
@@ -192,7 +197,8 @@ namespace ts {
             void enqueue(const Action& action, bool highPriority = false);
 
             // Remove all instructions with type in bitmask (with mutex already held).
-            void cancelActions(int typeMask);
+            // If index is not NPOS, only remove actions for this plugin.
+            void cancelActions(int typeMask, size_t index = NPOS);
 
             // Execute all commands until one needs to wait (with mutex already held).
             // The event can be used to unlock a wait action.
