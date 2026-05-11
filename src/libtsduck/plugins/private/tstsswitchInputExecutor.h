@@ -142,6 +142,9 @@ namespace ts {
             size_t _outFirst = 0;                                       // Index of first packet to output in _buffer.
             size_t _outCount = 0;                                       // Number of packets to output, not always contiguous, may wrap up.
             monotonic_time _start_time {monotonic_time::clock::now()};  // Creation time, initialized with current system time.
+            monotonic_time _waitIFrameStartTime {monotonic_time::clock::now()}; // Time when wait for I-frame started.
+            std::vector<uint8_t> _concat {};                            // Buffer for I-frame search payload concatenation.
+            std::vector<size_t> _pl_sizes {};                           // Buffer for payload sizes tracking.
 
             // Implementation of Thread.
             virtual void main() override;

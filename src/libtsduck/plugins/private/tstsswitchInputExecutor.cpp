@@ -139,6 +139,9 @@ void ts::tsswitch::InputExecutor::setWaitIFrame(bool on)
     if (on != _waitIFrame) {
         debug(u"setting wait-for-I-frame to %s", on);
         _droppedCount = 0;
+        if (on) {
+            _waitIFrameStartTime = monotonic_time::clock::now();
+        }
     }
     _waitIFrame = on;
 }
@@ -301,9 +304,20 @@ void ts::tsswitch::InputExecutor::main()
 
             // If we are waiting for an I-frame, drop all packets until one is found.
             if (_waitIFrame) {
+                if (monotonic_time::clock::now() - _waitIFrameStartTime >= cn::seconds(5)) {
+                    debug(u"I-frame timeout (5s) reached, forcing resume");
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(_mutex);
+                        _waitIFrame = false;
+                    }
+                    _droppedCount = 0;
+                }
+            }
+
+            if (_waitIFrame) {
                 size_t foundPacketIndex = NPOS;
-                std::vector<uint8_t> concat;
-                std::vector<size_t> pl_sizes;
+                _concat.clear();
+                _pl_sizes.clear();
 
                 // Lock for safe access to discovery results.
                 PID videoPID = PID_NULL;
@@ -327,25 +341,25 @@ void ts::tsswitch::InputExecutor::main()
                         // Concatenate payloads from this packet and subsequent packets in the received batch
                         // (up to a reasonable limit) and run FindIntraImage on the concatenated buffer.
                         const size_t MAX_CONCAT = 8192;  // bytes
-                        concat.clear();
-                        pl_sizes.clear();
-                        concat.reserve(MAX_CONCAT);
-                        pl_sizes.reserve(inCount - n);
+                        _concat.clear();
+                        _pl_sizes.clear();
+                        _concat.reserve(MAX_CONCAT);
+                        _pl_sizes.reserve(inCount - n);
 
-                        for (size_t m = n; m < inCount && concat.size() < MAX_CONCAT; ++m) {
+                        for (size_t m = n; m < inCount && _concat.size() < MAX_CONCAT; ++m) {
                             const TSPacket& p2(_buffer[inFirst + m]);
                             // If we know the PID, only concatenate from that PID.
                             if (p2.hasPayload() && (videoPID == PID_NULL || p2.getPID() == videoPID)) {
                                 const size_t psz = p2.getPayloadSize();
-                                const size_t to_copy = std::min(psz, MAX_CONCAT - concat.size());
-                                concat.insert(concat.end(), p2.getPayload(), p2.getPayload() + to_copy);
-                                pl_sizes.push_back(to_copy);
+                                const size_t to_copy = std::min(psz, MAX_CONCAT - _concat.size());
+                                _concat.insert(_concat.end(), p2.getPayload(), p2.getPayload() + to_copy);
+                                _pl_sizes.push_back(to_copy);
                             }
                         }
 
                         // Search for PES start prefix (00 00 01) inside the concatenated buffer.
-                        const uint8_t* const cdata = concat.data();
-                        const size_t csize = concat.size();
+                        const uint8_t* const cdata = _concat.data();
+                        const size_t csize = _concat.size();
                         for (size_t p = 0; p + 3 <= csize; ++p) {
                             if (cdata[p] == 0x00 && cdata[p + 1] == 0x00 && cdata[p + 2] == 0x01) {
                                 // Check that there is a valid PES header at this position.
@@ -359,13 +373,9 @@ void ts::tsswitch::InputExecutor::main()
                                         if (off != NPOS) {
                                             debug(u"found I-frame using cached codec %s", CodecTypeEnum().name(videoCodec));
                                         }
-                                        else {
-                                            debug(u"failed to find I-frame using cached codec %s, trying fallbacks", CodecTypeEnum().name(videoCodec));
-                                        }
                                     }
-
-                                    if (off == NPOS) {
-                                        // Try multiple codecs since we don't know the exact format yet or cached codec failed.
+                                    else {
+                                        // Try multiple codecs since we don't know the exact format yet.
                                         off = PESPacket::FindIntraImage(cdata + p, csize - p);
                                         if (off != NPOS) {
                                             debug(u"found I-frame using generic detection");
@@ -393,13 +403,13 @@ void ts::tsswitch::InputExecutor::main()
                                         // Found it! Map byte offset within concat buffer to packet index.
                                         size_t remaining = p + off;
                                         size_t packetOffset = 0;
-                                        for (; packetOffset < pl_sizes.size(); ++packetOffset) {
-                                            if (remaining < pl_sizes[packetOffset]) {
+                                        for (; packetOffset < _pl_sizes.size(); ++packetOffset) {
+                                            if (remaining < _pl_sizes[packetOffset]) {
                                                 break;
                                             }
-                                            remaining -= pl_sizes[packetOffset];
+                                            remaining -= _pl_sizes[packetOffset];
                                         }
-                                        // Map pl_sizes index back to actual packet index in _buffer.
+                                        // Map _pl_sizes index back to actual packet index in _buffer.
                                         // We need to find which packet contributed to the packetOffset-th element of pl_sizes.
                                         size_t actualN = n;
                                         size_t contributedCount = 0;

@@ -200,9 +200,9 @@ void ts::tsswitch::Core::setInputLocked(size_t index, bool abortCurrent)
                 enqueue(Action(START, index, true));
                 enqueue(Action(WAIT_STARTED, index));
             }
+            enqueue(Action(RESTART_TIMEOUT));
             enqueue(Action(WAIT_INPUT, index));
             enqueue(Action(RESUME_OUTPUT));
-            enqueue(Action(RESTART_TIMEOUT));
         }
         else if (_opt.delayed_switch) {
             // With --delayed-switch, first start the next plugin.
@@ -583,9 +583,9 @@ bool ts::tsswitch::Core::inputReceived(size_t pluginIndex)
                 enqueue(Action(STOP, _curPlugin));
                 enqueue(Action(WAIT_STOPPED, _curPlugin));
             }
+            enqueue(Action(RESTART_TIMEOUT));
             enqueue(Action(WAIT_INPUT, _opt.primary_input));
             enqueue(Action(RESUME_OUTPUT));
-            enqueue(Action(RESTART_TIMEOUT));
         }
         else {
             enqueue(Action(SUSPEND_TIMEOUT));
